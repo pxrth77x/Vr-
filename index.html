@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SK Vision</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0a0c10">
+<style>
+:root{color-scheme:dark;--ink:#0a0c10;--fg:#f2f4f7;--dim:#aab2bd;--glass:rgba(16,19,24,.62);--line:rgba(255,255,255,.22);--pinch:#ffd24a}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--ink);color:var(--fg);font:15px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow:hidden;overscroll-behavior:none}
+video,canvas{position:fixed;inset:0;width:100%;height:100%}
+video{object-fit:cover}
+canvas{pointer-events:none}
+#panel{position:fixed;left:50%;top:38%;width:320px;transform:translate(-50%,-50%);border-radius:18px;overflow:hidden;background:#000;box-shadow:0 14px 48px rgba(0,0,0,.55),0 0 0 1px var(--line)}
+#panel.hot{box-shadow:0 14px 48px rgba(0,0,0,.55),0 0 0 2px var(--pinch)}
+#grip{height:24px;background:var(--glass);backdrop-filter:blur(10px);display:grid;place-items:center;touch-action:none;cursor:grab}
+#grip i{width:44px;height:4px;border-radius:2px;background:rgba(255,255,255,.6)}
+.scr{aspect-ratio:16/9;display:grid;place-items:center;padding:12px;text-align:center;color:var(--dim);font-size:13px}
+.scr iframe{width:100%;height:100%;border:0;display:block;margin:-12px}
+#ui{position:fixed;left:0;right:0;bottom:0;padding:12px 12px calc(12px + env(safe-area-inset-bottom,0px));display:grid;gap:8px;background:linear-gradient(transparent,rgba(0,0,0,.55) 40%)}
+.row{display:flex;gap:8px}
+input[type=text]{flex:1;min-width:0;height:44px;border-radius:12px;border:1px solid var(--line);background:var(--glass);backdrop-filter:blur(10px);color:var(--fg);padding:0 14px;font:inherit}
+button{height:44px;padding:0 16px;border-radius:12px;border:1px solid var(--line);background:var(--glass);backdrop-filter:blur(10px);color:var(--fg);font:inherit;font-weight:600}
+button:active{background:rgba(255,255,255,.18)}
+button.on{border-color:var(--pinch);color:var(--pinch)}
+button:disabled{opacity:.5}
+input[type=range]{flex:1;accent-color:var(--pinch);min-width:0}
+#st{font-size:13px;color:var(--fg);text-shadow:0 1px 4px #000;min-height:1.4em}
+#show{position:fixed;top:calc(12px + env(safe-area-inset-top,0px));right:12px;display:none;height:38px}
+:focus-visible{outline:2px solid var(--pinch);outline-offset:2px}
+</style>
+</head>
+<body>
+<video id="cam" playsinline muted></video>
+<canvas id="cv"></canvas>
+
+<div id="panel">
+  <div id="grip" title="Drag to move"><i></i></div>
+  <div class="scr" id="scr">Paste a YouTube link below, then tap Go.</div>
+</div>
+
+<button id="show">Show controls</button>
+
+<div id="ui">
+  <div id="st">Tap Start to turn on the camera.</div>
+  <div class="row">
+    <input type="text" id="url" inputmode="url" placeholder="YouTube link" aria-label="YouTube link">
+    <button id="go">Go</button>
+  </div>
+  <div class="row">
+    <button id="start">Start</button>
+    <button id="hands" class="on">Hands on</button>
+    <input type="range" id="size" min="160" max="800" value="320" aria-label="Screen size">
+    <button id="hide">Hide</button>
+  </div>
+</div>
+
+<script type="module">
+import {HandLandmarker,FilesetResolver} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const $=s=>document.querySelector(s);
+const vid=$('#cam'),cv=$('#cv'),ctx=cv.getContext('2d'),panel=$('#panel'),scr=$('#scr'),st=$('#st'),size=$('#size');
+let landmarker=null,handsOn=true;
+let pos={x:innerWidth/2,y:innerHeight*.38},tgt={...pos};
+let w=Math.min(innerWidth*.8,420),tw=w;
+let lastT=-1,drag=null,two=null;
+const clamp=(v,a,b)=>Math.min(b,Math.max(a,v));
+const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+
+function fit(){
+  const dpr=devicePixelRatio||1;
+  cv.width=innerWidth*dpr;cv.height=innerHeight*dpr;
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  size.max=Math.round(innerWidth*.98);
+}
+addEventListener('resize',fit);fit();
+size.value=w;
+
+function apply(){
+  panel.style.left=pos.x+'px';panel.style.top=pos.y+'px';panel.style.width=w+'px';
+}
+function smooth(){
+  pos.x+=(tgt.x-pos.x)*.35;pos.y+=(tgt.y-pos.y)*.35;
+  w+=(tw-w)*.3;
+  apply();
+}
+apply();
+
+/* YouTube */
+function ytId(s){
+  s=s.trim();
+  const m=s.match(/(?:v=|youtu\.be\/|embed\/|shorts\/|live\/)([\w-]{11})/)||s.match(/^([\w-]{11})$/);
+  return m&&m[1];
+}
+function load(){
+  const id=ytId($('#url').value);
+  if(!id){scr.textContent="That isn't a YouTube link. Paste a full video link.";return;}
+  scr.innerHTML='<iframe src="https://www.youtube-nocookie.com/embed/'+id+'?playsinline=1&rel=0" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen title="YouTube player"></iframe>';
+}
+$('#go').onclick=load;
+$('#url').addEventListener('keydown',e=>{if(e.key==='Enter')load();});
+
+/* Touch fallback: drag by grip, resize by slider */
+const grip=$('#grip');
+grip.onpointerdown=e=>{
+  grip.setPointerCapture(e.pointerId);
+  const ox=pos.x-e.clientX,oy=pos.y-e.clientY;
+  grip.onpointermove=m=>{tgt.x=pos.x=m.clientX+ox;tgt.y=pos.y=m.clientY+oy;apply();};
+};
+grip.onpointerup=grip.onpointercancel=()=>{grip.onpointermove=null;};
+size.oninput=()=>{tw=w=+size.value;apply();};
+
+/* Controls */
+$('#hands').onclick=e=>{handsOn=!handsOn;e.target.classList.toggle('on',handsOn);e.target.textContent=handsOn?'Hands on':'Hands off';};
+$('#hide').onclick=()=>{$('#ui').style.display='none';$('#show').style.display='block';};
+$('#show').onclick=()=>{$('#ui').style.display='grid';$('#show').style.display='none';};
+
+/* Camera + hand tracking */
+async function start(){
+  const b=$('#start');b.disabled=true;st.textContent='Starting camera…';
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}},audio:false});
+    vid.srcObject=stream;await vid.play();
+  }catch(e){
+    st.textContent='Camera unavailable: '+e.message+'. Open this page over HTTPS and allow camera access.';
+    b.disabled=false;return;
+  }
+  try{await document.documentElement.requestFullscreen();}catch(e){}
+  try{await navigator.wakeLock.request('screen');}catch(e){}
+  st.textContent='Loading hand tracking…';
+  try{
+    const fs=await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    landmarker=await HandLandmarker.createFromOptions(fs,{
+      baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',delegate:'GPU'},
+      runningMode:'VIDEO',numHands:2
+    });
+    st.textContent='Pinch the screen to move it. Pinch with both hands to resize.';
+  }catch(e){
+    st.textContent='Hand tracking failed to load. Drag the bar or use the slider instead.';
+  }
+  b.textContent='Running';
+  requestAnimationFrame(loop);
+}
+$('#start').onclick=start;
+
+function map(p){
+  const vw=vid.videoWidth,vh=vid.videoHeight,s=Math.max(innerWidth/vw,innerHeight/vh);
+  return{x:p.x*vw*s+(innerWidth-vw*s)/2,y:p.y*vh*s+(innerHeight-vh*s)/2};
+}
+function draw(pts,pinch){
+  ctx.lineWidth=2;ctx.strokeStyle=pinch?'#ffd24a':'rgba(255,255,255,.7)';
+  ctx.beginPath();
+  for(const c of HandLandmarker.HAND_CONNECTIONS){ctx.moveTo(pts[c.start].x,pts[c.start].y);ctx.lineTo(pts[c.end].x,pts[c.end].y);}
+  ctx.stroke();
+  ctx.fillStyle=pinch?'#ffd24a':'#fff';
+  for(const i of [4,8]){ctx.beginPath();ctx.arc(pts[i].x,pts[i].y,pinch?9:6,0,7);ctx.fill();}
+}
+
+function loop(){
+  requestAnimationFrame(loop);
+  ctx.clearRect(0,0,innerWidth,innerHeight);
+  if(landmarker&&handsOn&&vid.videoWidth&&vid.currentTime!==lastT){
+    lastT=vid.currentTime;
+    const res=landmarker.detectForVideo(vid,performance.now());
+    const pinches=[];
+    for(const h of res.landmarks){
+      const pts=h.map(map);
+      const pinch=dist(pts[4],pts[8])/dist(pts[0],pts[9])<.3;
+      draw(pts,pinch);
+      if(pinch)pinches.push({x:(pts[4].x+pts[8].x)/2,y:(pts[4].y+pts[8].y)/2});
+    }
+    if(pinches.length>=2){
+      const d=dist(pinches[0],pinches[1]);
+      if(!two)two={d0:d,w0:tw};
+      tw=clamp(two.w0*d/two.d0,160,innerWidth*.98);
+      size.value=tw;drag=null;
+    }else if(pinches.length===1){
+      two=null;
+      const c=pinches[0];
+      if(!drag){
+        const r=panel.getBoundingClientRect(),m=40;
+        if(c.x>r.left-m&&c.x<r.right+m&&c.y>r.top-m&&c.y<r.bottom+m)drag={ox:pos.x-c.x,oy:pos.y-c.y};
+      }
+      if(drag){tgt.x=c.x+drag.ox;tgt.y=c.y+drag.oy;}
+    }else{drag=two=null;}
+    panel.classList.toggle('hot',!!drag||!!two);
+  }
+  smooth();
+}
+</script>
+</body>
+</html>
